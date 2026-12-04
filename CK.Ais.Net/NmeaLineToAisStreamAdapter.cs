@@ -24,6 +24,9 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
     readonly INmeaAisMessageStreamProcessor<TExtraFieldParser> _messageProcessor;
     readonly NmeaParserOptions _options;
     readonly Dictionary<int, FragmentedMessage> _messageFragments = [];
+    // The groups whose message has already been reported as an error (non-zero padding in a non-last fragment):
+    // they must not be reported again as incomplete messages.
+    readonly HashSet<int> _alreadyReportedGroups = [];
     int _messagesProcessed = 0;
     int _messagesProcessedAtLastUpdate = 0;
 
@@ -51,9 +54,21 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
         _options = options.Copy();
     }
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Reports the fragmented messages that are still incomplete as errors (the same way as when they
+    /// exceed the <see cref="NmeaParserOptions.MaximumUnmatchedFragmentAge"/>), in the order of their
+    /// first received fragment, then completes the message processor.
+    /// </summary>
     public void OnCompleted()
     {
+        if( _messageFragments.Count > 0 )
+        {
+            var pendingGroupIds = _messageFragments.OrderBy( kv => kv.Value.LineNumber ).Select( kv => kv.Key ).ToArray();
+            foreach( int groupId in pendingGroupIds )
+            {
+                ReportIncompleteMessage( groupId );
+            }
+        }
         _messageProcessor.OnCompleted();
     }
 
@@ -118,6 +133,8 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
                     lineNumber );
                 // To not throw an "Received incomplete fragmented message." error, collect all fragments
                 // from this group and when all fragments are received, just not call OnNext.
+                // If the group is never completed, it is dropped without error (one error per message).
+                _alreadyReportedGroups.Add( groupId );
             }
 
             if( !_messageFragments.TryGetValue( groupId, out FragmentedMessage fragments ) )
@@ -135,12 +152,15 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
                     parsedLine.Line,
                     new ArgumentException( $"Already received sentence {oneBasedSentenceNumber} for group {groupId}" ),
                     lineNumber );
+                // The new sentence replaces the previous one: its buffer is returned to the pool.
+                ArrayPool<byte>.Shared.Return( fragmentBuffers[oneBasedSentenceNumber - 1], _options.ClearReturnedBuffer );
             }
 
             byte[] buffer = ArrayPool<byte>.Shared.Rent( parsedLine.Line.Length );
             fragmentBuffers[oneBasedSentenceNumber - 1] = buffer;
             parsedLine.Line.CopyTo( buffer );
             fragmentBuffersLength[oneBasedSentenceNumber - 1] = parsedLine.Line.Length;
+            fragments.LineNumbers[oneBasedSentenceNumber - 1] = lineNumber;
 
             bool allFragmentsReceived = true;
             int totalPayloadSize = 0;
@@ -240,32 +260,45 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
 
             for( int i = 0; i < fragmentToRemoveCount; ++i )
             {
-                int groupId = fragmentGroupIdsToRemove[i];
-                FragmentedMessage fragmentedMessage = _messageFragments[groupId];
-                Span<byte[]> fragmentBuffers = fragmentedMessage.Buffers;
-
-                // Find the last non-null entry in the list. (It would be easier to use LINQ's
-                // Last operator, but this we way avoid the allocations inherent in Last,
-                // although since this is a case we don't expect to hit much in normal
-                // operation, it's not clear how much that matters.)
-                byte[]? lastFragmentBuffer = null;
-                int lastFragmentBufferLength = default;
-                for( int o = fragmentBuffers.Length - 1; lastFragmentBuffer is null; --o )
-                {
-                    lastFragmentBuffer = fragmentBuffers[o];
-                    lastFragmentBufferLength = fragmentedMessage.BuffersLength[o];
-                }
-
-                ReadOnlySpan<byte> line = lastFragmentBuffer.AsSpan( 0, lastFragmentBufferLength );
-
-                _messageProcessor.OnError(
-                    line,
-                    new ArgumentException( "Received incomplete fragmented message." ),
-                    fragmentedMessage.LineNumber );
-
-                FreeMessageFragments( groupId );
+                ReportIncompleteMessage( fragmentGroupIdsToRemove[i] );
             }
         }
+    }
+
+    void ReportIncompleteMessage( int groupId )
+    {
+        if( _alreadyReportedGroups.Contains( groupId ) )
+        {
+            FreeMessageFragments( groupId );
+            return;
+        }
+
+        FragmentedMessage fragmentedMessage = _messageFragments[groupId];
+        Span<byte[]> fragmentBuffers = fragmentedMessage.Buffers;
+
+        // Find the last non-null entry in the list. (It would be easier to use LINQ's
+        // Last operator, but this we way avoid the allocations inherent in Last,
+        // although since this is a case we don't expect to hit much in normal
+        // operation, it's not clear how much that matters.)
+        // The line number reported is the one of this fragment (and not the one of the first received fragment).
+        byte[]? lastFragmentBuffer = null;
+        int lastFragmentBufferLength = default;
+        int lastFragmentLineNumber = default;
+        for( int o = fragmentBuffers.Length - 1; lastFragmentBuffer is null; --o )
+        {
+            lastFragmentBuffer = fragmentBuffers[o];
+            lastFragmentBufferLength = fragmentedMessage.BuffersLength[o];
+            lastFragmentLineNumber = fragmentedMessage.LineNumbers[o];
+        }
+
+        ReadOnlySpan<byte> line = lastFragmentBuffer.AsSpan( 0, lastFragmentBufferLength );
+
+        _messageProcessor.OnError(
+            line,
+            new ArgumentException( "Received incomplete fragmented message." ),
+            lastFragmentLineNumber );
+
+        FreeMessageFragments( groupId );
     }
 
     /// <inheritdoc/>
@@ -319,7 +352,10 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
 
         ArrayPool<int>.Shared.Return( fragmentedMessage.RentedBufferArrayLength, _options.ClearReturnedBuffer );
 
+        ArrayPool<int>.Shared.Return( fragmentedMessage.RentedLineNumbers, _options.ClearReturnedBuffer );
+
         _messageFragments.Remove( groupId );
+        _alreadyReportedGroups.Remove( groupId );
     }
 
     readonly struct FragmentedMessage
@@ -332,9 +368,11 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
             BufferCount = count;
             LineNumber = lineNumber;
             RentedBufferArrayLength = ArrayPool<int>.Shared.Rent( count );
+            RentedLineNumbers = ArrayPool<int>.Shared.Rent( count );
 
             Buffers.Clear();
             BuffersLength.Clear();
+            LineNumbers.Clear();
         }
 
         /// <summary>
@@ -379,10 +417,20 @@ public class NmeaLineToAisStreamAdapter<TExtraFieldParser> : INmeaLineStreamProc
         /// </remarks>
         public readonly Span<byte[]> Buffers => RentedBufferArray.AsSpan( 0, BufferCount );
 
+        /// <summary>
+        /// Gets the line number of the first received fragment: the age of the message is computed from it.
+        /// </summary>
         public int LineNumber { get; }
 
         public readonly int[] RentedBufferArrayLength { get; }
 
         public readonly Span<int> BuffersLength => RentedBufferArrayLength.AsSpan( 0, BufferCount );
+
+        public readonly int[] RentedLineNumbers { get; }
+
+        /// <summary>
+        /// Gets the line number of each received fragment.
+        /// </summary>
+        public readonly Span<int> LineNumbers => RentedLineNumbers.AsSpan( 0, BufferCount );
     }
 }
